@@ -1,5 +1,7 @@
 """Автоматизация официальных веб-страниц через Playwright и Firefox."""
 import os
+import configparser
+import shutil
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -26,6 +28,46 @@ DEFAULT_RESPONSE_SELECTOR = (
 )
 
 
+def _default_firefox_executable():
+    """Find the regular Firefox installation before Playwright's private build."""
+    candidates = []
+    if os.name == "nt":
+        for folder in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)")):
+            if folder:
+                candidates.append(Path(folder) / "Mozilla Firefox" / "firefox.exe")
+    else:
+        found = shutil.which("firefox")
+        if found:
+            candidates.append(Path(found))
+    return next((str(path) for path in candidates if path.is_file()), None)
+
+
+def _default_firefox_profile():
+    """Return the user's default Firefox profile, preserving its existing data."""
+    if os.name == "nt":
+        profiles_ini = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming")) / "Mozilla/Firefox/profiles.ini"
+        profiles_root = profiles_ini.parent / "Profiles"
+    else:
+        profiles_ini = Path.home() / ".mozilla/firefox/profiles.ini"
+        profiles_root = profiles_ini.parent
+
+    if profiles_ini.is_file():
+        config = configparser.ConfigParser()
+        config.read(profiles_ini, encoding="utf-8")
+        profiles = [
+            config[section]
+            for section in config.sections()
+            if section.lower().startswith("profile") and config[section].get("path")
+        ]
+        profile = next((item for item in profiles if item.get("default") == "1"), None)
+        if profile is None:
+            profile = next((item for item in profiles if "default-release" in item.get("path", "")), None)
+        if profile is not None:
+            path = Path(profile["path"])
+            return path if path.is_absolute() or profile.get("isrelative", "1") != "1" else profiles_root / path
+    return Path.home() / ".refactor_loop" / "firefox-profile"
+
+
 class WebProvider(Provider):
     """Отправляет промпты в Firefox и читает ответы из официальных чатов."""
 
@@ -45,12 +87,12 @@ class WebProvider(Provider):
         timeout_error=None,
         persistent=True,
     ):
-        self.profile_dir = Path(profile_dir) if profile_dir else (
-            Path.home() / ".refactor_loop" / "firefox-profile"
-        )
-        # По умолчанию Playwright использует свою совместимую сборку Firefox.
+        self.profile_dir = Path(profile_dir) if profile_dir else _default_firefox_profile()
+        # По умолчанию запускаем установленный пользователем Firefox.
         self.firefox_executable = (
-            firefox_executable or os.environ.get("REFACTOR_LOOP_FIREFOX_EXECUTABLE")
+            firefox_executable
+            or os.environ.get("REFACTOR_LOOP_FIREFOX_EXECUTABLE")
+            or _default_firefox_executable()
         )
         self.prompt_selector = prompt_selector
         self.send_selector = send_selector
