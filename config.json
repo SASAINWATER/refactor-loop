@@ -1,14 +1,14 @@
 {
-  "project_path": "C:/work/my_project",
+  "project_path": ".",
   "spec_file": "SPEC.md",
-  "test_command": "python -m pytest -q",
+  "test_command": "python -m unittest discover -s tests -q",
   "test_timeout_sec": 600,
   "max_iterations": 30,
   "max_fails_per_task": 2,
   "max_context_chars": 80000,
   "confirm_apply": true,
   "allow_red_baseline": false,
-  "key_files": ["main.py", "src/core/*"],
+  "key_files": ["main.py", "git_ops.py"],
   "include": ["*.py", "*.js", "*.ts", "*.tsx", "*.jsx", "*.toml"],
   "exclude": [".env*", "*/.env*", "*.env", "*.pem", "*.key", "*secret*", "*credential*", "*-lock.json", "*.min.js"],
   "protected": ["tests/*", "*/tests/*", "test_*", "*/test_*", "*.test.*", "*.spec.*"]
