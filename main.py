@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Полуавтоматический цикл «Кодер + Критик»: AUDIT -> PATCH -> REVIEW."""
+"""Цикл «Кодер + Критик»: AUDIT -> PATCH -> REVIEW."""
 import argparse
 import fnmatch
 import json
@@ -11,7 +11,7 @@ from pathlib import Path
 
 import git_ops
 import prompts
-from relay import ClipboardRelay, Provider, Quit, prompt_input
+from relay import ApiProvider, ClipboardRelay, Provider, ProviderError, Quit, prompt_input
 
 DEFAULTS = {
     "spec_file": "SPEC.md",
@@ -110,8 +110,8 @@ def resolve_config(cfg, config_path):
     return cfg
 
 
-def first_setup(root):
-    """Первая настройка (один раз): безопасно создаёт локальный git, не зависая."""
+def first_setup(root, auto=False):
+    """Первая настройка (один раз): создаёт локальный git без зависания."""
     state = git_ops.repo_state(root)
     if state == "ready":
         return True
@@ -121,12 +121,16 @@ def first_setup(root):
         return False
     if state == "no_head":
         print("Git-репозиторий есть, но в нём нет коммитов.", flush=True)
-    question = "Нет git с коммитом. Создать локально (нужно для отката)? [y/N]: "
-    try:
-        answer = prompt_input(question).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print("\nОтмена настройки.", flush=True)
-        return False
+    if auto:
+        # --auto означает явное согласие на автоматическое создание снимка.
+        answer = "y"
+    else:
+        question = "Нет git с коммитом. Создать локально (нужно для отката)? [y/N]: "
+        try:
+            answer = prompt_input(question).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nОтмена настройки.", flush=True)
+            return False
     if answer not in ("y", "yes", "д", "да"):
         print("Отказ. Создай git-репозиторий с коммитом вручную и запусти снова.", flush=True)
         return False
@@ -507,13 +511,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="config.json")
     parser.add_argument("--reset", action="store_true", help="откатить текущую задачу и начать с аудита")
+    parser.add_argument(
+        "--manual", action="store_true",
+        help="legacy-режим: копировать промпт и вставлять ответ вручную",
+    )
+    parser.add_argument(
+        "--auto", action="store_true",
+        help="полностью автоматический режим: API ИИ и применение правок без подтверждений",
+    )
     args = parser.parse_args()
+    if args.manual and args.auto:
+        parser.error("--manual и --auto несовместимы")
     try:
         cfg = load_config(args.config)
         resolve_config(cfg, args.config)
-        if not first_setup(cfg["project_path"]):
+        if args.auto:
+            cfg["confirm_apply"] = False
+        # API настраивается до любого изменения проекта, чтобы не создавать Git
+        # а затем падать из-за отсутствующих учётных данных.
+        provider = ClipboardRelay() if args.manual else ApiProvider.from_env()
+        if not first_setup(cfg["project_path"], auto=args.auto):
             return
-        Loop(cfg, ClipboardRelay(), args.reset).run()
+        Loop(cfg, provider, args.reset).run()
+    except ProviderError as e:
+        raise SystemExit(f"Ошибка ИИ: {e}")
     except git_ops.GitError as e:
         raise SystemExit(f"Ошибка git: {e}")
     except OSError as e:
