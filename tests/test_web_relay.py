@@ -13,7 +13,7 @@ import git_ops
 import main
 import relay
 import web_relay
-from tests.helpers import ROOT, file_block
+from tests.helpers import file_block
 
 
 class FakeLocator:
@@ -132,6 +132,9 @@ def make_web_provider(tmp, page, **overrides):
         "request_timeout_ms": 10,
         "login_timeout_ms": 100,
         "response_timeout_ms": 1000,
+        # Existing DOM tests exercise one-shot transport; persistent session
+        # has a separate regression test below.
+        "persistent": False,
     }
     options.update(overrides)
     provider = web_relay.WebProvider(**options)
@@ -190,32 +193,41 @@ class WebProviderTest(unittest.TestCase):
                 provider.ask("critic", "Промпт")
             self.assertTrue(context.closed)
 
+    def test_persistent_session_reuses_chat_and_closes_explicitly(self):
+        with tempfile.TemporaryDirectory(prefix="rloop-web-persistent-") as tmp:
+            page = FakePage()
+            provider, page, context, _ = make_web_provider(tmp, page, persistent=True)
+            self.assertEqual(provider.ask("critic", "first"), "APPROVED")
+            self.assertFalse(context.closed)
+            self.assertEqual(len(page.urls), 1)
+            page.response_texts = ["old response"]
+            self.assertEqual(provider.ask("critic", "second"), "APPROVED")
+            self.assertEqual(len(page.urls), 1)
+            provider.close()
+            self.assertTrue(context.closed)
+
 
 class MainProviderSelectionTest(unittest.TestCase):
     def run_main(self, argv):
         web = object()
-        manual = object()
         with patch("main.WebProvider", return_value=web) as web_class, \
-             patch("main.ClipboardRelay", return_value=manual) as clipboard, \
              patch("main.first_setup", return_value=True), \
              patch("main.load_config", return_value={"project_path": "/tmp"}), \
              patch("main.resolve_config"), \
              patch("main.Loop") as loop, \
              patch.object(sys, "argv", argv):
             main.main()
-        return web, manual, web_class, clipboard, loop
+        return web, web_class, loop
 
     def test_default_mode_uses_firefox_web_provider(self):
-        web, manual, web_class, clipboard, loop = self.run_main(["main.py"])
+        web, web_class, loop = self.run_main(["main.py"])
         self.assertIs(loop.call_args.args[1], web)
         web_class.assert_called_once_with()
-        clipboard.assert_not_called()
 
-    def test_manual_flag_explicitly_selects_legacy_relay(self):
-        web, manual, web_class, clipboard, loop = self.run_main(["main.py", "--manual"])
-        self.assertIs(loop.call_args.args[1], manual)
+    def test_setup_only_does_not_create_a_provider(self):
+        web, web_class, loop = self.run_main(["main.py", "--setup-only"])
         web_class.assert_not_called()
-        clipboard.assert_called_once_with()
+        loop.assert_not_called()
 
 
 class ScriptedProvider(relay.Provider):

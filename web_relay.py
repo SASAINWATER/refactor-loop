@@ -1,18 +1,25 @@
 """Автоматизация официальных веб-страниц через Playwright и Firefox."""
 import os
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from relay import Provider, ProviderError
 
 WEB_URLS = {
-    "coder": "https://arena.ai",
-    "critic": "https://gemini.google.com",
+    # Arena Agent Mode и Gemini App — официальные веб-интерфейсы,
+    # а не их API-endpoints.
+    "coder": "https://arena.ai/agent",
+    "critic": "https://gemini.google.com/app",
 }
 DEFAULT_PROMPT_SELECTOR = "textarea, [contenteditable='true']"
 DEFAULT_SEND_SELECTOR = (
     "button[type='submit'], button[aria-label*='Send' i], "
     "button[aria-label*='Отправить' i]"
+)
+DEFAULT_ASSISTANT_RESPONSE_SELECTOR = (
+    "[data-message-author-role='assistant'], "
+    "[data-testid='message'][data-author='assistant']"
 )
 DEFAULT_RESPONSE_SELECTOR = (
     ".markdown, .prose, article, [data-testid*='message'], [data-testid*='response']"
@@ -20,7 +27,7 @@ DEFAULT_RESPONSE_SELECTOR = (
 
 
 class WebProvider(Provider):
-    """Открывает официальную страницу, отправляет промпт и читает ответ из DOM."""
+    """Отправляет промпты в Firefox и читает ответы из официальных чатов."""
 
     def __init__(
         self,
@@ -30,11 +37,13 @@ class WebProvider(Provider):
         prompt_selector=DEFAULT_PROMPT_SELECTOR,
         send_selector=DEFAULT_SEND_SELECTOR,
         response_selector=DEFAULT_RESPONSE_SELECTOR,
+        assistant_response_selector=DEFAULT_ASSISTANT_RESPONSE_SELECTOR,
         request_timeout_ms=30000,
         login_timeout_ms=300000,
         response_timeout_ms=120000,
         headless=False,
         timeout_error=None,
+        persistent=True,
     ):
         self.profile_dir = Path(profile_dir) if profile_dir else (
             Path.home() / ".refactor_loop" / "firefox-profile"
@@ -46,12 +55,18 @@ class WebProvider(Provider):
         self.prompt_selector = prompt_selector
         self.send_selector = send_selector
         self.response_selector = response_selector
+        self.assistant_response_selector = assistant_response_selector
         self.request_timeout_ms = request_timeout_ms
         self.login_timeout_ms = login_timeout_ms
         self.response_timeout_ms = response_timeout_ms
         self.headless = headless
+        self.persistent = persistent
         self._timeout_error = timeout_error or TimeoutError
-        self._playwright_factory = playwright_factory or self._load_playwright()
+        # Import/launch are lazy: project and SPEC validation must happen first.
+        self._playwright_factory = playwright_factory
+        self._stack = None
+        self._context = None
+        self._pages = {}
 
     def _load_playwright(self):
         try:
@@ -64,15 +79,75 @@ class WebProvider(Provider):
         self._timeout_error = PlaywrightTimeoutError
         return sync_playwright
 
+    def _ensure_context(self):
+        if self._context is not None:
+            return self._context
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        stack = ExitStack()
+        try:
+            if self._playwright_factory is None:
+                self._playwright_factory = self._load_playwright()
+            playwright = stack.enter_context(self._playwright_factory())
+            options = {
+                "headless": self.headless,
+                "viewport": {"width": 1280, "height": 900},
+            }
+            if self.firefox_executable:
+                options["executable_path"] = self.firefox_executable
+            context = playwright.firefox.launch_persistent_context(
+                user_data_dir=str(self.profile_dir), **options
+            )
+            stack.callback(context.close)
+        except Exception:
+            try:
+                stack.close()
+            except Exception:
+                pass
+            raise
+        self._stack = stack
+        self._context = context
+        self._pages = {}
+        return context
+
+    def close(self):
+        """Закрывает контекст и драйвер; повторный вызов безопасен."""
+        stack, self._stack = self._stack, None
+        self._context = None
+        self._pages = {}
+        if stack is not None:
+            try:
+                stack.close()
+            except Exception as e:
+                # Cleanup не должен заменять основную ошибку цикла.
+                print(f"Ошибка закрытия Firefox: {e}", flush=True)
+
+    def __enter__(self):
+        self._ensure_context()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
+
+    @staticmethod
+    def _locators(page, selector):
+        """Возвращает все совпадения, а не только первый скрытый элемент."""
+        locator = page.locator(selector)
+        try:
+            return locator.all()
+        except (AttributeError, TypeError):
+            # Fallback для простых fake-объектов и старых драйверов.
+            return [locator.first] if locator.count() else []
+
     def _wait_for_prompt(self, page):
         """Ждём форму, не блокируя возможность ручного входа в браузере."""
         deadline = time.monotonic() + self.login_timeout_ms / 1000
         announced = False
         while True:
             try:
-                locator = page.locator(self.prompt_selector).first
-                if locator.count() and locator.is_visible():
-                    return locator
+                for locator in self._locators(page, self.prompt_selector):
+                    if locator.is_visible():
+                        return locator
             except Exception:
                 # Навигация после входа может временно сделать DOM недоступным.
                 pass
@@ -92,15 +167,32 @@ class WebProvider(Provider):
             page.wait_for_timeout(max(1, min(1000, int(remaining * 1000))))
 
     def _find_visible(self, page, selector, timeout_ms):
-        locator = page.locator(selector).first
         try:
-            locator.wait_for(state="visible", timeout=timeout_ms)
-            return locator
+            locators = self._locators(page, selector)
+            for locator in locators:
+                if locator.is_visible():
+                    return locator
+            if not locators:
+                page.locator(selector).first.wait_for(state="visible", timeout=timeout_ms)
+                for locator in self._locators(page, selector):
+                    if locator.is_visible():
+                        return locator
+                return None
+            # Если все элементы пока скрыты, ждём первый, затем проверяем
+            # все совпадения ещё раз.
+            locators[0].wait_for(state="visible", timeout=timeout_ms)
+            for locator in locators:
+                if locator.is_visible():
+                    return locator
         except self._timeout_error:
             return None
 
     def _response_text(self, page):
-        texts = page.locator(self.response_selector).all_inner_texts()
+        # Prefer an explicit assistant container; broad selectors are only a
+        # fallback and may otherwise return a nested code block or user prompt.
+        texts = page.locator(self.assistant_response_selector).all_inner_texts()
+        if not any(text and text.strip() for text in texts):
+            texts = page.locator(self.response_selector).all_inner_texts()
         for text in reversed(texts):
             if text and text.strip():
                 return text.strip()
@@ -119,7 +211,9 @@ class WebProvider(Provider):
                 else:
                     last = current
                     stable = 0
-                if stable >= 1:
+                # Два одинаковых снимка с интервалом 500 мс уменьшают риск
+                # вернуть частичный ответ во время потоковой выдачи.
+                if stable >= 2:
                     return current
             page.wait_for_timeout(500)
         raise ProviderError(
@@ -127,8 +221,9 @@ class WebProvider(Provider):
             "Проверьте, что ответ появился в чате."
         )
 
-    def _ask_on_page(self, page, url, prompt):
-        page.goto(url, wait_until="domcontentloaded", timeout=self.request_timeout_ms)
+    def _ask_on_page(self, page, url, prompt, navigate=True):
+        if navigate:
+            page.goto(url, wait_until="domcontentloaded", timeout=self.request_timeout_ms)
         field = self._wait_for_prompt(page)
         previous = self._response_text(page)
         field.fill(prompt)
@@ -140,6 +235,28 @@ class WebProvider(Provider):
             field.press("Enter")
         return self._wait_for_response(page, previous, prompt)
 
+    @staticmethod
+    def _page_closed(page):
+        try:
+            return page.is_closed()
+        except AttributeError:
+            return False
+
+    def _ask_with_context(self, role, prompt):
+        context = self._ensure_context()
+        page = self._pages.get(role)
+        navigate = True
+        if page is None or self._page_closed(page):
+            if page is None and not self._pages and context.pages:
+                page = context.pages[0]
+            else:
+                page = context.new_page()
+            self._pages[role] = page
+        else:
+            # Не уходим с уже открытого чата между запросами одной роли.
+            navigate = False
+        return self._ask_on_page(page, WEB_URLS[role], prompt, navigate=navigate)
+
     def ask(self, role, prompt):
         if role not in WEB_URLS:
             raise ProviderError(f"Неизвестная роль для веб-режима: {role}")
@@ -147,25 +264,18 @@ class WebProvider(Provider):
             raise ProviderError("Промпт для веб-режима пуст")
         print(f">>> Запрос через официальную страницу ({role})", flush=True)
         try:
-            self.profile_dir.mkdir(parents=True, exist_ok=True)
-            with self._playwright_factory() as playwright:
-                options = {
-                    "headless": self.headless,
-                    "viewport": {"width": 1280, "height": 900},
-                }
-                if self.firefox_executable:
-                    options["executable_path"] = self.firefox_executable
-                context = playwright.firefox.launch_persistent_context(
-                    user_data_dir=str(self.profile_dir), **options
-                )
+            if not self.persistent:
+                self._ensure_context()
                 try:
-                    page = context.pages[0] if context.pages else context.new_page()
-                    return self._ask_on_page(page, WEB_URLS[role], prompt)
+                    return self._ask_with_context(role, prompt)
                 finally:
-                    context.close()
+                    self.close()
+            return self._ask_with_context(role, prompt)
         except ProviderError:
+            self.close()
             raise
         except Exception as e:
+            self.close()
             raise ProviderError(
                 f"Ошибка Firefox: {e}. Если браузер не найден, выполните "
                 "python -m playwright install firefox."

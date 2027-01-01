@@ -11,7 +11,7 @@ from pathlib import Path
 
 import git_ops
 import prompts
-from relay import ClipboardRelay, Provider, ProviderError, Quit, prompt_input
+from relay import Provider, ProviderError, prompt_input
 from web_relay import WebProvider
 
 DEFAULTS = {
@@ -32,6 +32,9 @@ DEFAULTS = {
 }
 
 STEPS = ("audit", "patch", "review", "done")
+# Не даём бесконечному циклу на битом ответе модели. None по-прежнему означает
+# явную паузу провайдера, а не ошибку формата.
+MAX_ANSWER_ATTEMPTS = 3
 DEFAULT_SPEC = """Исправляй только ошибки и точечные багфиксы. Не добавляй новые фичи,
 не меняй публичные API и UX, не ослабляй тесты. Сохраняй существующие инварианты проекта."""
 
@@ -49,9 +52,17 @@ def load_config(path, missing_ok=False):
         raise SystemExit(f"Файл конфига не найден: {path}")
     except (OSError, UnicodeError, ValueError) as e:
         raise SystemExit(f"Не удалось прочитать конфиг {path}: {e}")
+    def no_duplicate_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"дубликат ключа {key!r}")
+            result[key] = value
+        return result
+
     try:
-        cfg = json.loads(raw)
-    except json.JSONDecodeError as e:
+        cfg = json.loads(raw, object_pairs_hook=no_duplicate_keys)
+    except ValueError as e:
         raise SystemExit(f"Ошибка JSON в конфиге {path}: {e}")
     if not isinstance(cfg, dict):
         raise SystemExit("Конфиг должен быть JSON-объектом.")
@@ -62,21 +73,39 @@ def validate_config(cfg):
     """Проверяет типы до того, как они попадут в pathlib/subprocess/state."""
     if not isinstance(cfg, dict):
         raise SystemExit("Конфиг должен быть JSON-объектом.")
+    unknown = set(cfg) - set(DEFAULTS) - {"project_path"}
+    if unknown:
+        raise SystemExit("Неизвестные ключи конфига: " + ", ".join(sorted(map(str, unknown))))
     if "project_path" in cfg and not isinstance(cfg["project_path"], (str, os.PathLike)):
         raise SystemExit("project_path должен быть строкой с путём.")
-    if isinstance(cfg.get("project_path"), str) and not cfg["project_path"].strip():
+    try:
+        project_path = os.fspath(cfg.get("project_path", "."))
+    except (OSError, TypeError, ValueError) as e:
+        raise SystemExit(f"project_path должен быть строкой с путём: {e}")
+    if not isinstance(project_path, str):
+        raise SystemExit("project_path должен быть строкой с путём.")
+    if not project_path.strip():
         raise SystemExit("project_path не может быть пустым.")
-    if isinstance(cfg.get("project_path"), str) and "\0" in cfg["project_path"]:
-        raise SystemExit("project_path не может содержать NUL.")
+    if any(ord(char) < 32 for char in project_path):
+        raise SystemExit("project_path не может содержать управляющие символы.")
     spec = cfg.get("spec_file", "SPEC.md")
     if not isinstance(spec, str) or not spec.strip():
         raise SystemExit("spec_file должен быть непустой строкой.")
-    if "\0" in spec:
-        raise SystemExit("spec_file не может содержать NUL.")
+    if any(ord(char) < 32 for char in spec):
+        raise SystemExit("spec_file не может содержать управляющие символы.")
+    if spec != spec.strip():
+        raise SystemExit("spec_file не должен начинаться или заканчиваться пробелом.")
+    # Нормализуем оба разделителя ещё до работы с pathlib: на POSIX
+    # обратный слеш иначе незаметно становится обычным символом имени.
+    spec = spec.replace("\\", "/")
+    while spec.startswith("./"):
+        spec = spec[2:]
     spec_path = Path(spec)
-    if (spec_path.is_absolute() or spec.startswith(("/", "\\"))
-            or ".." in spec_path.parts or ":" in spec
-            or any(part.lower() in (".git", ".refactor_loop") for part in spec_path.parts)):
+    parts = spec.split("/")
+    if (not spec or spec.startswith("/") or spec_path.is_absolute() or ":" in spec
+            or any(part in ("", ".", "..") for part in parts)
+            or any(part[-1] in ". " for part in parts if part)
+            or any(part.lower() in (".git", ".refactor_loop") for part in parts)):
         raise SystemExit("spec_file должен быть относительным путём внутри проекта.")
     if spec_path == Path("."):
         raise SystemExit("spec_file должен указывать на файл, а не на каталог.")
@@ -85,7 +114,7 @@ def validate_config(cfg):
         raise SystemExit("test_command должен быть строкой (пустая строка отключает тесты).")
     if isinstance(cfg.get("test_command"), str) and "\0" in cfg["test_command"]:
         raise SystemExit("test_command не может содержать NUL.")
-    for key in ("confirm_apply", "allow_red_baseline"):
+    for key in ("confirm_apply", "allow_red_baseline", "allow_missing_spec"):
         if key in cfg and not isinstance(cfg[key], bool):
             raise SystemExit(f"{key} должен быть true или false.")
     for key in ("max_iterations", "max_fails_per_task", "max_context_chars"):
@@ -99,8 +128,10 @@ def validate_config(cfg):
         raise SystemExit("test_timeout_sec должен быть конечным положительным числом.")
     for key in ("key_files", "include", "exclude", "protected"):
         if key in cfg and (not isinstance(cfg[key], list)
-                           or not all(isinstance(item, str) for item in cfg[key])):
-            raise SystemExit(f"{key} должен быть списком строк.")
+                           or not all(isinstance(item, str) and item
+                                      and not any(ord(char) < 32 for char in item)
+                                      for item in cfg[key])):
+            raise SystemExit(f"{key} должен быть списком непустых строк без управляющих символов.")
     return cfg
 
 
@@ -159,12 +190,14 @@ def fresh_state():
 
 def unsafe_path(p):
     """Проверка относительного пути одинаково на POSIX и Windows."""
-    if not isinstance(p, str) or not p or "\0" in p:
+    if (not isinstance(p, str) or not p or "\\" in p
+            or any(ord(char) < 32 for char in p)):
         return True
     normalized = p.replace("\\", "/")
     parts = normalized.split("/")
     return (Path(normalized).is_absolute() or ":" in normalized
             or any(part in ("", ".", "..") for part in parts)
+            or any(part[-1] in ". " for part in parts if part)
             or any(part.lower() in (".git", ".refactor_loop") for part in parts))
 
 
@@ -173,6 +206,8 @@ def validate_state(st):
     def bad(message):
         raise SystemExit(f"Некорректный state.json: {message}. Удали его или запусти с --reset.")
 
+    if not isinstance(st, dict):
+        bad("state должен быть объектом")
     if st.get("phase") not in STEPS:
         bad("неизвестная фаза")
     for key in ("round", "fails"):
@@ -193,19 +228,30 @@ def validate_state(st):
     tasks = st.get("tasks")
     if not isinstance(tasks, list):
         bad("tasks должен быть списком")
+    ids = set()
     for task in tasks:
         if not isinstance(task, dict):
             bad("каждая задача должна быть объектом")
         if task.get("status") not in ("pending", "done", "failed"):
             bad("неизвестный статус задачи")
         if (not isinstance(task.get("id"), int) or isinstance(task.get("id"), bool)
-                or not isinstance(task.get("prio"), str) or not isinstance(task.get("text"), str)
-                or not isinstance(task.get("files"), list)
-                or not all(isinstance(p, str) for p in task["files"])):
-            bad("поля задачи имеют неверный тип")
+                or task["id"] <= 0 or task["id"] in ids
+                or task.get("prio") not in ("P0", "P1", "P2")
+                or not isinstance(task.get("text"), str) or not task["text"].strip()
+                or not isinstance(task.get("files"), list) or not task["files"]
+                or not all(isinstance(p, str) and p for p in task["files"])
+                or len(set(task["files"])) != len(task["files"])):
+            bad("поля задачи имеют неверный тип или значения")
+        ids.add(task["id"])
         for p in task["files"]:
             if unsafe_path(p):
                 bad(f"недопустимый путь задачи: {p!r}")
+    if st["phase"] == "done" and any(t["status"] == "pending" for t in tasks):
+        bad("нельзя завершить цикл с pending-задачей")
+    if st["phase"] in ("audit", "done") and (st["touched"] or st["extra"]):
+        bad("в фазе audit/done не должно быть touched/extra")
+    if st["phase"] == "review" and not st["touched"]:
+        bad("в фазе review должны быть изменения")
 
 
 class Loop:
@@ -236,14 +282,17 @@ class Loop:
             else:
                 raise SystemExit(f"Не найден (или не UTF-8) файл спецификации: {self.spec_rel}")
         self.state_file = self.dir / "state.json"
+        self._service_path(self.state_file)
         if reset and self.state_file.exists():
             try:
                 old = json.loads(self.state_file.read_text("utf-8"))
                 touched = old.get("touched", []) if isinstance(old, dict) else []
                 if not isinstance(touched, list) or not all(isinstance(p, str) for p in touched):
                     touched = []
-                # Не позволяем повреждённому state.json выйти за пределы проекта.
+                # Не позволяем повреждённому state.json выйти за пределы проекта
+                # или откатить защищённый SPEC/тесты.
                 touched = [p for p in touched if not unsafe_path(p)]
+                self._check_touched(touched)
             except (OSError, ValueError):
                 touched = []
             git_ops.rollback(self.root, touched)
@@ -260,25 +309,48 @@ class Loop:
                 loaded = {}
             self.st = {**fresh_state(), **loaded}
             validate_state(self.st)
+            self._check_touched(self.st["touched"])
         else:
             self.st = fresh_state()
         self.save()
 
+    def _service_path(self, path):
+        """Запрещает symlink/at-path escape в каталоге служебных файлов."""
+        if self.dir.is_symlink() or not self.dir.is_dir():
+            raise OSError(".refactor_loop должен быть обычным каталогом")
+        path = Path(path)
+        if path.is_symlink() or not path.resolve().is_relative_to(self.dir.resolve()):
+            raise OSError(f"небезопасный служебный путь: {path}")
+        return path
+
+    def _check_touched(self, paths):
+        """State не должен разрешать откат или коммит защищённых файлов."""
+        for path in paths:
+            if unsafe_path(path):
+                raise SystemExit(f"Некорректный путь в state.json: {path!r}")
+            if path == self.spec_rel or match(path, self.cfg["protected"]):
+                raise SystemExit(f"Защищённый файл не может быть в touched: {path}")
+
     def save(self):
-        tmp = self.dir / "state.tmp"
+        tmp = self._service_path(self.dir / "state.tmp")
+        state_file = self._service_path(self.state_file)
         tmp.write_text(json.dumps(self.st, ensure_ascii=False, indent=2), "utf-8")
-        os.replace(tmp, self.state_file)
+        os.replace(tmp, state_file)
 
     def log(self, name, text):
         path, i = self.dir / name, 2
-        while path.exists():
+        while True:
+            self._service_path(path)
+            if not path.exists():
+                break
             path = self.dir / f"{Path(name).stem}.{i}{Path(name).suffix}"
             i += 1
         path.write_text(text, "utf-8")
 
     def note(self, message):
         print(message, flush=True)
-        with open(self.dir / "loop.log", "a", encoding="utf-8") as f:
+        log_path = self._service_path(self.dir / "loop.log")
+        with open(log_path, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%F %T')} r{self.st['round']} {message}\n")
 
     def visible(self):
@@ -288,7 +360,11 @@ class Loop:
     def files_block(self, paths, limit=None):
         chunks, sent, size = [], set(), 0
         for rel in paths:
-            text = git_ops.read_text(self.root / rel)
+            try:
+                text = git_ops.read_project_text(self.root, rel)
+            except git_ops.GitError as e:
+                self.note(f"Пропущен небезопасный путь: {e}")
+                continue
             if text is None:
                 continue
             chunk = f"### {rel}\n~~~~\n{text}\n~~~~\n"
@@ -304,16 +380,35 @@ class Loop:
 
     def ask(self, role, prompt, parse):
         n = self.st["round"]
-        self.log(f"round_{n}_{role}_prompt.md", prompt)
-        while True:
-            answer = self.provider.ask(role, prompt)
+        for attempt in range(1, MAX_ANSWER_ATTEMPTS + 1):
+            attempt_prompt = prompt
+            if attempt > 1:
+                attempt_prompt += (
+                    "\n\n## Техническое повторение\nПредыдущий ответ не соответствовал "
+                    "формату. Верни только формат, указанный в системной инструкции, "
+                    "без пояснений и ручных действий."
+                )
+            self.log(f"round_{n}_{role}_prompt.md", attempt_prompt)
+            answer = self.provider.ask(role, attempt_prompt)
             if answer is None:
                 return None
+            if not isinstance(answer, str):
+                print(f"Провайдер вернул не текст; попытка {attempt}/"
+                      f"{MAX_ANSWER_ATTEMPTS}.", flush=True)
+                continue
             self.log(f"round_{n}_{role}_response.md", answer)
-            result = parse(answer)
+            try:
+                result = parse(answer)
+            except (TypeError, ValueError, UnicodeError) as e:
+                print(f"Ответ модели не разобран ({e}); запрос повторяется автоматически.", flush=True)
+                continue
             if result is not None:
                 return result
-            print("Формат не распознан или ответ обрезан. Скопируй ответ целиком (или x).", flush=True)
+            print(f"Формат не распознан или ответ обрезан; попытка {attempt}/"
+                  f"{MAX_ANSWER_ATTEMPTS}.", flush=True)
+        print("Не удалось получить ответ в нужном формате. Состояние сохранено; "
+              "запуск можно повторить.", flush=True)
+        return None
 
     def test(self):
         log_file = self.dir / f"round_{self.st['round']}_tests.log"
@@ -321,6 +416,7 @@ class Loop:
                                  self.cfg["test_timeout_sec"], log_file)
 
     def drop(self):
+        self._check_touched(self.st["touched"])
         git_ops.rollback(self.root, self.st["touched"])
         self.st.update(phase="patch", touched=[], extra=[], feedback="", fails=0, test_log="")
         self.save()
@@ -356,7 +452,13 @@ class Loop:
         if tasks is None:
             return False  # пауза по запросу пользователя, не переспрашивать бесконечно
         tasks.sort(key=lambda t: t["prio"])
-        self.st["tasks"] = [{"id": i, "status": "pending", **t} for i, t in enumerate(tasks, 1)]
+        new_tasks = [{"id": i, "status": "pending", **t} for i, t in enumerate(tasks, 1)]
+        try:
+            validate_state({**fresh_state(), "phase": "patch", "tasks": new_tasks})
+        except SystemExit:
+            self.note("Критик вернул некорректные задачи; состояние сохранено.")
+            return False
+        self.st["tasks"] = new_tasks
         self.st["phase"] = "patch" if tasks else "done"
         self.save()
         for t in self.st["tasks"]:
@@ -415,6 +517,7 @@ class Loop:
                 return self.fail(f"Отклонено человеком: {reply or 'без причины'}")
 
         paths = sorted({*prev_touched, *targets})
+        self._check_touched(paths)
         snapshot = None
         try:
             snapshot = git_ops.capture_files(self.root, paths)
@@ -468,6 +571,7 @@ class Loop:
             return True
         if not st["touched"]:
             return self.fail("Нет изменений для review")
+        self._check_touched(st["touched"])
         try:
             diff = git_ops.stage_diff(self.root, st["touched"])
         except (git_ops.GitError, OSError) as e:
@@ -493,6 +597,7 @@ class Loop:
     def run(self):
         # SPEC защищён так же, как и при применении правки; не разрешаем молча
         # коммитить или тестировать посторонние незакоммиченные его изменения.
+        self._check_touched(self.st["touched"])
         allowed = set(self.st["touched"])
         git_ops.check_clean(self.root, allowed)
         if self.st["strict"] is None:
@@ -524,30 +629,31 @@ def main():
     parser.add_argument("--config", default="config.json")
     parser.add_argument("--reset", action="store_true", help="откатить текущую задачу и начать с аудита")
     parser.add_argument(
-        "--manual", action="store_true",
-        help="legacy-режим: копировать промпт и вставлять ответ вручную",
+        "--setup-only", action="store_true",
+        help="выполнить только первичную Git-настройку, без запуска ИИ",
     )
     parser.add_argument(
         "--auto", action="store_true",
         help="простой автоматический цикл: текущая папка, встроенная SPEC, без подтверждений",
     )
     args = parser.parse_args()
-    if args.manual and args.auto:
-        parser.error("--manual и --auto несовместимы")
+    provider = None
     try:
-        cfg = load_config(args.config, missing_ok=args.auto)
+        cfg = load_config(args.config, missing_ok=args.auto or args.setup_only)
         resolve_config(cfg, args.config)
         if args.auto:
             cfg["confirm_apply"] = False
             cfg["allow_missing_spec"] = True
-            if not Path(cfg["project_path"]).exists():
-                # В --auto текущая папка — явный целевой проект пользователя.
-                cfg["project_path"] = str(Path.cwd().resolve())
-                print(f"Использую текущую папку: {cfg['project_path']}", flush=True)
-        # Веб-провайдер проверяет зависимость до изменения проекта.
-        provider = ClipboardRelay() if args.manual else WebProvider()
+            # При отсутствующем config.json resolve_config уже выбрал текущую
+            # папку. Не подставляем её при опечатке в явно заданном project_path:
+            # это могло бы изменить чужой проект вместо сообщения об ошибке.
+        # Сначала завершаем явно запрошенную Git-настройку. Иначе отсутствие
+        # Playwright могло бы помешать создать начальный коммит после ответа y.
         if not first_setup(cfg["project_path"], auto=args.auto):
             return
+        if args.setup_only:
+            return
+        provider = WebProvider()
         Loop(cfg, provider, args.reset).run()
     except ProviderError as e:
         raise SystemExit(f"Ошибка ИИ: {e}")
@@ -555,8 +661,13 @@ def main():
         raise SystemExit(f"Ошибка git: {e}")
     except OSError as e:
         raise SystemExit(f"Ошибка файловой системы: {e}")
-    except (Quit, KeyboardInterrupt, EOFError):
+    except (KeyboardInterrupt, EOFError):
         print("\nПауза. Состояние сохранено, запусти снова для продолжения.", flush=True)
+    finally:
+        if provider is not None:
+            close = getattr(provider, "close", None)
+            if close is not None:
+                close()
 
 
 if __name__ == "__main__":

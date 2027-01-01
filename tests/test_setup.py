@@ -103,7 +103,7 @@ class NoHangTest(unittest.TestCase):
             cfg = tmp / "config.json"
             cfg.write_text(json.dumps({"project_path": str(proj), "test_command": ""}), encoding="utf-8")
             p = subprocess.run(
-                [sys.executable, str(ROOT / "main.py"), "--config", str(cfg), "--manual"],
+                [sys.executable, str(ROOT / "main.py"), "--config", str(cfg), "--setup-only"],
                 input="n\n", capture_output=True, text=True, encoding="utf-8", timeout=20,
                 cwd=ROOT,
             )
@@ -112,7 +112,7 @@ class NoHangTest(unittest.TestCase):
             self.assertIn("Нет git с коммитом. Создать локально (нужно для отката)? [y/N]:", p.stdout)
             self.assertFalse((proj / ".git").exists())
 
-    def test_cli_piped_first_setup_yes_then_pause(self):
+    def test_cli_piped_first_setup_yes_creates_commit_without_browser(self):
         with tempfile.TemporaryDirectory(prefix="rloop-cli-yes-") as tmp:
             tmp = Path(tmp)
             proj = tmp / "project"
@@ -122,14 +122,14 @@ class NoHangTest(unittest.TestCase):
             cfg = tmp / "config.json"
             cfg.write_text(json.dumps({"project_path": str(proj), "test_command": ""}), encoding="utf-8")
             p = subprocess.run(
-                [sys.executable, str(ROOT / "main.py"), "--config", str(cfg), "--manual"],
-                input="y\nq\n", capture_output=True, text=True, encoding="utf-8", timeout=30,
+                [sys.executable, str(ROOT / "main.py"), "--config", str(cfg), "--setup-only"],
+                input="y\n", capture_output=True, text=True, encoding="utf-8", timeout=30,
                 cwd=ROOT,
             )
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("Локальный git с начальным коммитом создан.", p.stdout)
-            self.assertIn("Промпт", p.stdout)
-            self.assertIn("Пауза.", p.stdout)
+            self.assertNotIn("Промпт", p.stdout)
+            self.assertNotIn("Пауза.", p.stdout)
             self.assertEqual(git_ops.repo_state(proj), "ready")
             self.assertEqual(git_ops.git(proj, "status", "--porcelain")[1].strip(), "")
 

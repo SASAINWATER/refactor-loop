@@ -83,6 +83,13 @@ class ValidateTest(unittest.TestCase):
 
 
 class ApplyTest(unittest.TestCase):
+    def test_whole_file_write_does_not_require_patch_file(self):
+        root = make_project({"app.py": "x = 1\n"})
+        c = change(files={"app.py": "x = 2\n"})
+        targets, opts = git_ops.validate(root, c, {"app.py"}, ["SPEC.md"], None)
+        git_ops.write_changes(root, c, targets, opts, None)
+        self.assertEqual((root / "app.py").read_text(encoding="utf-8"), "x = 2\n")
+
     def test_write_changes_preserves_bom_and_crlf(self):
         root = make_project()
         (root / "crlf.py").write_bytes(b"x = 1\r\n")

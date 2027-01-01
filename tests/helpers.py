@@ -1,6 +1,8 @@
 """Общие фикстуры для тестов."""
-import sys
+import os
+import shlex
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -9,13 +11,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import git_ops
-import main
-import prompts
 import relay
 
 
 def python_command(code):
-    return subprocess.list2cmdline([sys.executable, "-c", code])
+    """Команда для shell=True с правильным quoting для каждой ОС."""
+    argv = [sys.executable, "-c", code]
+    return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
 
 
 class FakeProvider(relay.Provider):
@@ -35,11 +37,12 @@ class FakeProvider(relay.Provider):
 
 def make_project(files=None, spec="Тестовая спецификация", commit=True):
     d = Path(tempfile.mkdtemp(prefix="rloop-"))
-    (d / "SPEC.md").write_text(spec, "utf-8")
+    (d / "SPEC.md").write_bytes(spec.encode("utf-8"))
     for rel, text in (files or {}).items():
         p = d / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, "utf-8")
+        # Не даём Windows преобразовать fixture CRLF в CRCRLF.
+        p.write_bytes(text.encode("utf-8"))
     if commit:
         git_ops.init_repo(d)
     return d

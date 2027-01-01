@@ -23,9 +23,11 @@ def _env(**extra):
         "GIT_TERMINAL_PROMPT": "0",     # не спрашивать логин/пароль
         "GIT_EDITOR": "echo",           # не открывать редактор сообщения коммита
         "GIT_SEQUENCE_EDITOR": "echo",
-        "GIT_PAGER": "echo",
+        "GIT_PAGER": "cat",
+        "PAGER": "cat",
         "GIT_ASKPASS": "echo",
         "SSH_ASKPASS": "echo",
+        "GIT_SSH_COMMAND": "ssh -oBatchMode=yes -oStrictHostKeyChecking=yes",
         **extra,
     }
 
@@ -35,19 +37,34 @@ def _kill_tree(proc):
     if os.name == "nt":
         try:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                           capture_output=True, stdin=subprocess.DEVNULL)
-        except OSError:
+                           capture_output=True, stdin=subprocess.DEVNULL,
+                           check=False, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
             pass
     else:
         # start_new_session=True makes the child pid its process-group id.
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
+        except OSError:
             pass
     try:
         proc.kill()
     except (ProcessLookupError, OSError):
         pass
+
+
+def _reap_after_kill(proc):
+    """Ограниченно очищает process/pipes после неудачного timeout."""
+    try:
+        proc.wait(timeout=5)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def git(root, *args, check=True, timeout=GIT_TIMEOUT):
@@ -56,8 +73,9 @@ def git(root, *args, check=True, timeout=GIT_TIMEOUT):
     args = tuple(str(arg) for arg in args)
     try:
         proc = subprocess.Popen(
-            ["git", "-c", "core.quotepath=false", "-c", "core.editor=echo",
-             "-c", "commit.gpgSign=false", *args],
+            ["git", "--no-pager", "-c", "core.quotepath=false", "-c", "core.editor=echo",
+             "-c", "commit.gpgSign=false", "-c", f"core.hooksPath={os.devnull}",
+             "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", *args],
             cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL, env=_env(), start_new_session=(os.name == "posix"),
         )
@@ -71,7 +89,7 @@ def git(root, *args, check=True, timeout=GIT_TIMEOUT):
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as e:
         _kill_tree(proc)
-        proc.communicate()
+        _reap_after_kill(proc)
         raise GitError(f"git {' '.join(args[:2])}: таймаут {timeout}с") from e
     if check and proc.returncode:
         detail = stderr.decode("utf-8", "replace").strip()
@@ -86,6 +104,72 @@ def lit(root, *args, **kwargs):
     return git(root, "--literal-pathspecs", *args, **kwargs)
 
 
+def _check_rel(rel):
+    """Возвращает безопасный POSIX-путь либо вызывает GitError.
+
+    Правила одинаковые на POSIX и Windows: модель не должна получить
+    возможность обойти проверку сменой разделителя или диска.
+    """
+    if (not isinstance(rel, str) or not rel or "\\" in rel
+            or any(ord(char) < 32 for char in rel)):
+        raise GitError(f"недопустимый путь: {rel!r}")
+    parts = rel.split("/")
+    if (rel.startswith("/") or any(p in ("", ".", "..") for p in parts)
+            or ":" in rel or any(p[-1] in ". " for p in parts if p)
+            or any(p.lower() in (".git", ".refactor_loop") or p.lower().startswith("git~")
+                   for p in parts)):
+        raise GitError(f"недопустимый путь: {rel}")
+    return rel
+
+
+def _check_paths(paths):
+    if isinstance(paths, (str, bytes)):
+        raise GitError("пути должны быть списком, а не одной строкой")
+    try:
+        return list(dict.fromkeys(_check_rel(p) for p in paths))
+    except TypeError as e:
+        raise GitError("недопустимый список путей") from e
+
+
+def _project_path(root, rel):
+    """Проверяет также символьные ссылки в родительских каталогах."""
+    path = root.joinpath(*_check_rel(rel).split("/"))
+    try:
+        if path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise GitError(f"путь вне проекта: {rel}")
+        parent = path.parent
+        while parent != root:
+            if parent.is_symlink():
+                raise GitError(f"путь вне проекта: {rel}")
+            parent = parent.parent
+    except OSError as e:
+        raise GitError(f"не удалось проверить путь {rel}: {e}") from e
+    return path
+
+
+def _patch_path(root, patch_file):
+    raw = Path(patch_file)
+    if not raw.is_absolute():
+        raw = root / raw
+    try:
+        relative = raw.relative_to(root)
+    except ValueError as e:
+        raise GitError("файл patch должен находиться внутри проекта") from e
+    if not relative.parts or any(part in ("", ".", "..") for part in relative.parts):
+        raise GitError("недопустимый путь файла patch")
+    if raw.is_symlink():
+        raise GitError("файл patch не может быть символической ссылкой")
+    parent = raw.parent
+    while parent != root:
+        if parent.is_symlink():
+            raise GitError("файл patch не может иметь символическую ссылку в пути")
+        parent = parent.parent
+    resolved = raw.resolve()
+    if not resolved.is_relative_to(root):
+        raise GitError("файл patch должен находиться внутри проекта")
+    return resolved
+
+
 def ls(root):
     return [f for f in git(root, "ls-files", "-z")[1].split("\0") if f]
 
@@ -97,6 +181,12 @@ def read_text(path):
         return None if b"\0" in data else data.decode("utf-8-sig").replace("\r\n", "\n")
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def read_project_text(root, rel):
+    """Читает текст только из безопасного пути внутри project_path."""
+    root = Path(root).resolve()
+    return read_text(_project_path(root, rel))
 
 
 def repo_state(root):
@@ -124,6 +214,8 @@ def ensure_exclude(root):
     exclude = Path(out.strip())
     if not exclude.is_absolute():
         exclude = root / exclude
+    if exclude.is_symlink() or exclude.parent.is_symlink():
+        raise GitError("info/exclude не может быть символической ссылкой")
     exclude.parent.mkdir(parents=True, exist_ok=True)
     old = exclude.read_text("utf-8", errors="replace") if exclude.exists() else ""
     if ".refactor_loop/" not in old:
@@ -179,12 +271,22 @@ def ensure_repo(root):
         raise GitError("В репозитории нет ни одного коммита. Ответь y на первой настройке "
                        "или создай коммит вручную.")
     ensure_exclude(root)
+    ensure_identity(root)
 
 
 def check_clean(root, allowed):
     out = git(root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")[1]
-    allowed = {str(p) for p in allowed}
-    dirty = [e[3:] for e in out.split("\0") if e and e[3:] not in allowed]
+    allowed = set(_check_paths(allowed))
+    dirty = []
+    for entry in out.split("\0"):
+        if not entry:
+            continue
+        if len(entry) < 4:
+            raise GitError(f"не удалось разобрать git status: {entry!r}")
+        rel = entry[3:]
+        _check_rel(rel)
+        if rel not in allowed:
+            dirty.append(rel)
     if dirty:
         raise GitError("есть незакоммиченные изменения (закоммить или добавь в .gitignore): "
                        + ", ".join(dirty[:10]))
@@ -193,79 +295,104 @@ def check_clean(root, allowed):
 def validate(root, change, sent, protected, patch_file):
     """Проверяет всю правку ДО записи. Возвращает (изменяемые пути, опции git apply)."""
     root = Path(root).resolve()
-    diff, opts, patched = change["diff"], [], []
+    if not isinstance(change, dict):
+        raise GitError("правка должна быть объектом")
+    files = change.get("files")
+    diff = change.get("diff", "")
+    delete = change.get("delete", [])
+    if not isinstance(files, dict) or not isinstance(diff, str) or not isinstance(delete, list):
+        raise GitError("недопустимый формат правки")
+    if not all(isinstance(text, str) for text in files.values()):
+        raise GitError("содержимое файла должно быть строкой")
+    if not all(isinstance(rel, str) for rel in delete):
+        raise GitError("недопустимый путь в правке")
+    try:
+        sent = set(sent or ())
+    except TypeError as e:
+        raise GitError("недопустимый список уже видимых файлов") from e
+
+    opts, patched = [], []
     if diff:
-        if re.search(r"^(?:(?:rename|copy) (?:from|to) |.*mode 120000)", diff, re.M):
+        if re.search(r"^GIT binary patch", diff, re.M):
+            raise GitError("бинарные diff не поддерживаются; передай текстовый файл")
+        if re.search(r"^[ \t]*(?:(?:rename|copy) (?:from|to) |.*mode 120000)", diff, re.M):
             raise GitError("rename/copy/symlink в diff запрещены")
-        patch_file = Path(patch_file)
-        if not patch_file.is_absolute():
-            patch_file = root / patch_file
+        patch_file = _patch_path(root, patch_file)
         patch_file.parent.mkdir(parents=True, exist_ok=True)
-        patch_file.write_bytes(diff.encode("utf-8"))
-        strip = "-p1" if re.search(r"^(?:--- a/|\+\+\+ b/)", diff, re.M) else "-p0"
+        # Git expects LF in a patch even when the target file uses CRLF.
+        normalized_diff = diff.replace("\r\n", "\n").replace("\r", "\n")
+        added_lines = "\n".join(
+            line[1:] for line in normalized_diff.splitlines()
+            if line.startswith("+") and not line.startswith("+++ ")
+        )
+        if PLACEHOLDER.search(added_lines):
+            raise GitError("код заменён многоточием в diff")
+        patch_file.write_bytes(normalized_diff.encode("utf-8"))
+        strip = "-p1" if re.search(r"^(?:--- a/|\+\+\+ b/)", normalized_diff, re.M) else "-p0"
         opts = [strip, "--recount", "--ignore-whitespace", "--whitespace=nowarn"]
         out = git(root, "apply", "--numstat", "-z", *opts, str(patch_file))[1]
         for rec in out.split("\0"):
+            if not rec:
+                continue
             fields = rec.split("\t", 2)
-            if len(fields) == 3 and fields[2]:
-                patched.append(fields[2])
-        git(root, "apply", "--check", *opts, str(patch_file))
-    whole = [*change["files"], *change["delete"]]
-    if any(not isinstance(rel, str) or not rel for rel in [*whole, *patched]):
-        raise GitError("недопустимый путь в правке")
+            if len(fields) != 3 or not fields[2]:
+                raise GitError(f"не удалось определить путь в diff: {rec!r}")
+            patched.append(fields[2])
+
+    whole = [*files, *delete]
     if set(whole) & set(patched):
         raise GitError("один файл изменён двумя способами")
     targets = whole + patched
     if not targets:
         raise GitError("нет изменяемых файлов")
-    if len(set(targets)) != len(targets):
+    targets = _check_paths(targets)
+    if len(targets) != len(whole) + len(patched):
         raise GitError("один файл указан несколько раз")
 
     tracked = set(ls(root))
     for rel in targets:
-        if not isinstance(rel, str) or not rel:
-            raise GitError(f"недопустимый путь: {rel!r}")
-        parts = rel.split("/")
-        if any(p in ("", ".", "..") or ":" in p or p[-1] in ". "
-               or p.lower() in (".git", ".refactor_loop") or p.lower().startswith("git~") for p in parts):
-            raise GitError(f"недопустимый путь: {rel}")
-        path = root / rel
-        if path.is_symlink() or not path.resolve().is_relative_to(root):
-            raise GitError(f"путь вне проекта: {rel}")
+        _check_rel(rel)
+        path = _project_path(root, rel)
+        # Защита относится и к новым файлам, а не только к уже существующим.
+        if any(fnmatch.fnmatch(rel, pattern) for pattern in protected):
+            raise GitError(f"защищённый файл: {rel}")
         if path.exists():
+            if not path.is_file():
+                raise GitError(f"ожидался файл, а не каталог: {rel}")
             if rel not in tracked:
                 raise GitError(f"файл не отслеживается git: {rel}")
-            if any(fnmatch.fnmatch(rel, pattern) for pattern in protected):
-                raise GitError(f"защищённый файл: {rel}")
             if rel not in sent:
                 raise GitError(f"кодер не видел этот файл, правка запрещена: {rel}")
         elif git(root, "check-ignore", "-q", "--no-index", "--", rel, check=False)[0] == 0:
             raise GitError(f"путь попадает в .gitignore: {rel}")
-        if rel in change["files"]:
+        if rel in files:
             old = (read_text(path) or "") if path.exists() else ""
-            if len(PLACEHOLDER.findall(change["files"][rel])) > len(PLACEHOLDER.findall(old)):
+            if len(PLACEHOLDER.findall(files[rel])) > len(PLACEHOLDER.findall(old)):
                 raise GitError(f"код заменён многоточием: {rel}")
+    if diff:
+        git(root, "apply", "--check", *opts, str(patch_file))
     return targets, opts
 
 
 def write_changes(root, change, targets, opts, patch_file):
     """Пишет правку, сохраняя BOM и CRLF исходных файлов."""
     root = Path(root).resolve()
-    patch_file = Path(patch_file)
-    if not patch_file.is_absolute():
-        patch_file = root / patch_file
+    targets = _check_paths(targets)
+    if change.get("diff"):
+        patch_file = _patch_path(root, patch_file)
     styles = {}
     for rel in targets:
-        if (root / rel).is_file():
-            data = (root / rel).read_bytes()
+        path = _project_path(root, rel)
+        if path.is_file():
+            data = path.read_bytes()
             styles[rel] = (data.startswith(BOM), b"\r\n" in data)
-    if change["diff"]:
+    if change.get("diff"):
         git(root, "apply", *opts, str(patch_file))
-    for rel in change["delete"]:
-        (root / rel).unlink(missing_ok=True)
+    for rel in change.get("delete", []):
+        _project_path(root, rel).unlink(missing_ok=True)
     for rel in targets:
-        path = root / rel
-        if rel in change["files"]:
+        path = _project_path(root, rel)
+        if rel in change.get("files", {}):
             text = change["files"][rel]
         elif rel in styles and path.is_file():
             text = read_text(path)
@@ -273,6 +400,10 @@ def write_changes(root, change, targets, opts, patch_file):
             continue
         if text is None:
             continue
+        if not isinstance(text, str):
+            raise GitError(f"содержимое файла должно быть строкой: {rel}")
+        # Не допускаем двойной BOM или \r\r\n при повторной записи.
+        text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
         bom, crlf = styles.get(rel, (False, False))
         if crlf:
             text = text.replace("\n", "\r\n")
@@ -282,48 +413,62 @@ def write_changes(root, change, targets, opts, patch_file):
 
 def stage_diff(root, paths):
     root = Path(root).resolve()
-    paths = list(dict.fromkeys(paths))
+    paths = _check_paths(paths)
     if not paths:
         return ""
     tracked = set(ls(root))
-    present = [p for p in paths if p in tracked or (root / p).exists()]
+    present = [p for p in paths if p in tracked or _project_path(root, p).exists()]
     if present:
         lit(root, "add", "-A", "--", *present)
-    return lit(root, "diff", "--cached", "--no-ext-diff", "HEAD", "--", *paths)[1]
+    return lit(root, "diff", "--cached", "--no-ext-diff", "--no-renames", "HEAD", "--", *paths)[1]
 
 
 def commit(root, paths, message):
     root = Path(root).resolve()
-    paths = list(dict.fromkeys(paths))
+    paths = _check_paths(paths)
     if not paths:
         raise GitError("нечего коммитить")
-    names = lit(root, "diff", "--cached", "--name-only", "-z", "HEAD", "--", *paths)[1]
-    paths = [n for n in names.split("\0") if n]
+    names = lit(root, "diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD", "--", *paths)[1]
+    paths = _check_paths(n for n in names.split("\0") if n)
     if not paths:
         raise GitError("нечего коммитить")
-    # --no-verify: хуки не должны зависать или требовать ввода во время цикла
-    lit(root, "commit", "-q", "--no-verify", "-m", message, "--", *paths)
+    # Коммитим именно индекс, а не working tree: git commit -- <path>
+    # может взять более свежее, но ещё не проверенное критиком содержимое.
+    staged = _check_paths(n for n in lit(
+        root, "diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD")[1].split("\0") if n)
+    if set(staged) - set(paths):
+        raise GitError("в индексе есть посторонние изменения: " + ", ".join(sorted(set(staged) - set(paths))))
+    unstaged = _check_paths(n for n in lit(
+        root, "diff", "--name-only", "-z", "--no-ext-diff", "--no-renames")[1].split("\0") if n)
+    untracked = _check_paths(n for n in git(
+        root, "ls-files", "--others", "--exclude-standard", "-z")[1].split("\0") if n)
+    if unstaged or untracked:
+        raise GitError("рабочее дерево изменилось после staging; повтори подготовку diff: "
+                       + ", ".join((unstaged + untracked)[:10]))
+    # --no-verify: хуки не должны зависать или требовать ввода во время цикла.
+    lit(root, "commit", "-q", "--no-verify", "-m", message)
 
 
 def rollback(root, paths):
     root = Path(root).resolve()
-    paths = list(dict.fromkeys(paths))
+    paths = _check_paths(paths)
     if not paths:
         return
     lit(root, "reset", "-q", "HEAD", "--", *paths)
     for rel in paths:
+        path = _project_path(root, rel)
         if git(root, "cat-file", "-e", f"HEAD:{rel}", check=False)[0] == 0:
             lit(root, "checkout", "-q", "HEAD", "--", rel)
         else:
-            (root / rel).unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
 
 
 def capture_files(root, paths):
     """Снимок содержимого и прав файлов для транзакционного отката правки."""
     root = Path(root).resolve()
     snapshot = {}
-    for rel in dict.fromkeys(paths):
-        path = root / rel
+    for rel in _check_paths(paths):
+        path = _project_path(root, rel)
         if path.is_symlink():
             raise GitError(f"символическая ссылка не поддерживается: {rel}")
         if path.exists():
@@ -338,13 +483,21 @@ def capture_files(root, paths):
 def restore_files(root, snapshot, stage_paths=()):
     """Восстанавливает файлы и индекс после неудачной попытки применения."""
     root = Path(root).resolve()
-    paths = list(snapshot)
-    for rel, saved in snapshot.items():
-        path = root / rel
+    if not isinstance(snapshot, dict):
+        raise GitError("некорректный снимок файлов")
+    paths = _check_paths(snapshot)
+    stage_paths = _check_paths(stage_paths)
+    for rel in paths:
+        saved = snapshot[rel]
+        path = _project_path(root, rel)
         if saved is None:
             path.unlink(missing_ok=True)
         else:
+            if not isinstance(saved, tuple) or len(saved) != 2:
+                raise GitError(f"некорректный снимок файла: {rel}")
             data, mode = saved
+            if not isinstance(data, bytes) or not isinstance(mode, int):
+                raise GitError(f"некорректный снимок файла: {rel}")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
             path.chmod(mode)
@@ -364,6 +517,21 @@ def run_tests(root, command, timeout, log_file):
     log_file = Path(log_file)
     if not log_file.is_absolute():
         log_file = root / log_file
+    try:
+        relative_log = log_file.relative_to(root)
+    except ValueError as e:
+        raise GitError("файл лога тестов должен находиться внутри проекта") from e
+    if not relative_log.parts or any(part in ("", ".", "..") for part in relative_log.parts):
+        raise GitError("недопустимый путь файла лога тестов")
+    if not log_file.resolve().is_relative_to(root):
+        raise GitError("файл лога тестов должен находиться внутри проекта")
+    parent = log_file.parent
+    while parent != root:
+        if parent.is_symlink():
+            raise GitError("файл лога тестов не может иметь символическую ссылку в пути")
+        parent = parent.parent
+    if log_file.is_symlink():
+        raise GitError("файл лога тестов не может быть символической ссылкой")
     log_file.parent.mkdir(parents=True, exist_ok=True)
     if empty:
         Path(log_file).write_text(prefix + "\nexit=0\n", "utf-8")
@@ -379,7 +547,7 @@ def run_tests(root, command, timeout, log_file):
                 code = proc.wait(timeout)
             except subprocess.TimeoutExpired:
                 _kill_tree(proc)
-                proc.wait()
+                _reap_after_kill(proc)
                 code = "timeout"
     except OSError as e:
         raise GitError(f"Не удалось запустить тесты: {e}") from e

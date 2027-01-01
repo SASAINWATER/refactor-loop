@@ -59,34 +59,84 @@ DELETE = re.compile(r"^[ \t]*=== DELETE: (.+?) ===[ \t]*$", re.M)
 
 
 def _path(p):
+    if not isinstance(p, str) or any(ord(char) < 32 for char in p):
+        return ""
     p = p.strip(" `*\"'").replace("\\", "/")
     while p.startswith("./"):
         p = p[2:]
+    parts = p.split("/")
+    if (not p or p.startswith("/") or ":" in p
+            or any(part in ("", ".", "..") for part in parts)
+            or any(part.lower() in (".git", ".refactor_loop") for part in parts)):
+        return ""
     return p
 
 
+def _normalize_answer(answer):
+    if not isinstance(answer, str):
+        return None
+    answer = answer.replace("\r\n", "\n").replace("\r", "\n")
+    if answer.startswith("\ufeff"):
+        answer = answer[1:]
+    try:
+        answer.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return answer
+
+
 def _approved(answer):
+    answer = _normalize_answer(answer)
+    if answer is None:
+        return False
     lines = [l for l in answer.splitlines() if not l.strip().startswith(("```", "~~~"))]
     return "".join(lines).strip(" *`.") == "APPROVED"
 
 
+def _is_fence(line):
+    return bool(re.fullmatch(r"[ \t]*(?:`{3,}|~{3,})[^ \t\r\n]*[ \t]*", line))
+
+
+def _only_ignorable(text):
+    return all(not line.strip() or _is_fence(line) for line in text.splitlines())
+
+
 def parse_tasks(answer):
     """[] — дефектов нет, None — формат не распознан."""
+    answer = _normalize_answer(answer)
+    if answer is None:
+        return None
     if _approved(answer):
         return []
+    matches = list(LINE.finditer(answer))
+    if not matches or not _only_ignorable(LINE.sub("", answer)):
+        return None
     tasks = []
-    for p, files, text in LINE.findall(answer):
-        paths = [_path(f) for f in files.split(",") if _path(f)]
-        if not paths or not text.strip():
+    for match in matches:
+        p, files, text = match.groups()
+        paths = [_path(f) for f in files.split(",")]
+        if not paths or not all(paths) or len(set(paths)) != len(paths) or not text.strip():
             return None
         tasks.append({"prio": p, "files": paths, "text": text.strip()})
     return tasks or None
 
 
 def parse_verdict(answer):
+    answer = _normalize_answer(answer)
+    if answer is None:
+        return None
     if _approved(answer):
         return "APPROVED"
-    notes = [f"{p} {f.strip()}: {t}" for p, f, t in LINE.findall(answer)]
+    matches = list(LINE.finditer(answer))
+    if not matches or not _only_ignorable(LINE.sub("", answer)):
+        return None
+    notes = []
+    for match in matches:
+        p, files, text = match.groups()
+        paths = [_path(f) for f in files.split(",")]
+        if not paths or not all(paths) or not text.strip():
+            return None
+        notes.extend(f"{p} {path}: {text.strip()}" for path in paths)
     return "\n".join(notes) or None
 
 
@@ -104,6 +154,9 @@ def _unfence(body, is_markdown=False):
 
 def parse_coder(answer):
     """None — ответ обрезан, неоднозначен или не по формату."""
+    answer = _normalize_answer(answer)
+    if answer is None:
+        return None
     files, diffs = FILE.findall(answer), DIFF.findall(answer)
     opened = (len(re.findall(r"^[ \t]*=== FILE: ", answer, re.M)),
               len(re.findall(r"^[ \t]*=== DIFF ===", answer, re.M)))
@@ -111,12 +164,18 @@ def parse_coder(answer):
               len(re.findall(r"^[ \t]*=== END DIFF ===[ \t]*$", answer, re.M)))
     if opened != (len(files), len(diffs)) or closed != opened:
         return None
-    file_items = [(_path(p), _unfence(b, _path(p).endswith(".md"))) for p, b in files]
-    if len({p for p, _ in file_items}) != len(file_items):
-        return None  # два блока для одного файла — неоднозначная правка
-    deletes = [_path(p) for p in DELETE.findall(DIFF.sub("", FILE.sub("", answer)))]
-    if len(set(deletes)) != len(deletes):
+    file_items = [(_path(p), _unfence(b, _path(p).lower().endswith((".md", ".markdown"))))
+                  for p, b in files]
+    if (not all(name for name, _ in file_items)
+            or len({p for p, _ in file_items}) != len(file_items)):
+        return None  # пустой или повторяющийся путь делает правку неоднозначной
+    remainder = DIFF.sub("", FILE.sub("", answer))
+    deletes = [_path(p) for p in DELETE.findall(remainder)]
+    if (not all(deletes) or len(set(deletes)) != len(deletes)
+            or len(re.findall(r"^[ \t]*=== DELETE:", remainder, re.M)) != len(deletes)
+            or {p for p, _ in file_items} & set(deletes)):
         return None
+    outside = DELETE.sub("", remainder)
     result = {
         "files": dict(file_items),
         "diff": "".join(_unfence(d) for d in diffs),
@@ -124,12 +183,22 @@ def parse_coder(answer):
         "need": [],
     }
     if result["files"] or diffs or result["delete"]:
+        if not result["files"] and not result["delete"] and not result["diff"].strip():
+            return None
+        # Разрешены только пробелы и обёртки ~~~/``` вокруг протокольных блоков.
+        # Произвольный текст рядом с правкой не должен молча игнорироваться.
+        if not _only_ignorable(outside):
+            return None
         return result
-    need = re.search(r"^[\s`*]*NEED:\s*(.+)$", answer, re.M)
-    if not need:
+    needs = list(re.finditer(r"^[ \t]*NEED:[ \t]*(.+?)[ \t]*$", outside, re.M))
+    if len(needs) != 1:
         return None
-    paths = [_path(p) for p in need[1].split(",") if _path(p)]
-    if not paths:
+    need = needs[0]
+    outside_without_need = outside[:need.start()] + outside[need.end():]
+    if not _only_ignorable(outside_without_need):
+        return None
+    paths = [_path(p) for p in need.group(1).split(",")]
+    if not paths or not all(paths) or len(set(paths)) != len(paths):
         return None
     result["need"] = paths
     return result
