@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -254,6 +255,32 @@ class AutomaticWebCliTest(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 main.main()
             self.assertEqual((project / "app.py").read_text("utf-8"), "x = 2\n")
+            self.assertIn("x = 2", git_ops.git(project, "show", "HEAD:app.py")[1])
+            self.assertEqual(provider.calls, ["critic", "coder", "critic"])
+
+    def test_auto_without_config_or_spec_uses_current_directory(self):
+        with tempfile.TemporaryDirectory(prefix="rloop-web-simple-") as tmp:
+            project = Path(tmp) / "project"
+            project.mkdir()
+            (project / "app.py").write_text("x = 1\n", encoding="utf-8")
+            provider = ScriptedProvider([
+                "```\nP1 | app.py | починить x -> x = 2\n```",
+                file_block("app.py", "x = 2\n"),
+                "APPROVED",
+            ])
+            previous_cwd = Path.cwd()
+            try:
+                os.chdir(project)
+                with patch("main.WebProvider", return_value=provider), \
+                     patch("builtins.input", side_effect=AssertionError("input must not be called")), \
+                     patch.object(sys, "argv", ["main.py", "--auto"]), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    main.main()
+            finally:
+                os.chdir(previous_cwd)
+            self.assertEqual((project / "app.py").read_text("utf-8"), "x = 2\n")
+            self.assertFalse((project / "SPEC.md").exists())
+            self.assertFalse((project / "config.json").exists())
             self.assertIn("x = 2", git_ops.git(project, "show", "HEAD:app.py")[1])
             self.assertEqual(provider.calls, ["critic", "coder", "critic"])
 

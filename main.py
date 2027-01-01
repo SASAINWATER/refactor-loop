@@ -23,6 +23,7 @@ DEFAULTS = {
     "max_context_chars": 80000,
     "confirm_apply": True,
     "allow_red_baseline": False,
+    "allow_missing_spec": False,
     "key_files": [],
     "include": ["*.py", "*.js", "*.ts", "*.tsx", "*.jsx", "*.cs", "*.go", "*.java", "*.rs"],
     "exclude": [".env*", "*/.env*", "*.env", "*.pem", "*.key", "*secret*", "*credential*",
@@ -31,15 +32,21 @@ DEFAULTS = {
 }
 
 STEPS = ("audit", "patch", "review", "done")
+DEFAULT_SPEC = """Исправляй только ошибки и точечные багфиксы. Не добавляй новые фичи,
+не меняй публичные API и UX, не ослабляй тесты. Сохраняй существующие инварианты проекта."""
 
 
 def match(path, patterns):
     return any(fnmatch.fnmatch(path, p) for p in patterns)
 
 
-def load_config(path):
+def load_config(path, missing_ok=False):
     try:
         raw = Path(path).read_text("utf-8-sig")
+    except FileNotFoundError:
+        if missing_ok:
+            return {}
+        raise SystemExit(f"Файл конфига не найден: {path}")
     except (OSError, UnicodeError, ValueError) as e:
         raise SystemExit(f"Не удалось прочитать конфиг {path}: {e}")
     try:
@@ -223,7 +230,10 @@ class Loop:
             raise SystemExit("spec_file должен находиться внутри project_path")
         self.spec = git_ops.read_text(spec_path)
         if self.spec is None:
-            raise SystemExit(f"Не найден (или не UTF-8) файл спецификации: {self.spec_rel}")
+            if self.cfg.get("allow_missing_spec") and not spec_path.exists():
+                self.spec = DEFAULT_SPEC
+            else:
+                raise SystemExit(f"Не найден (или не UTF-8) файл спецификации: {self.spec_rel}")
         self.state_file = self.dir / "state.json"
         if reset and self.state_file.exists():
             try:
@@ -518,16 +528,21 @@ def main():
     )
     parser.add_argument(
         "--auto", action="store_true",
-        help="автоматический цикл: создание Git-снимка и применение правок без подтверждений",
+        help="простой автоматический цикл: текущая папка, встроенная SPEC, без подтверждений",
     )
     args = parser.parse_args()
     if args.manual and args.auto:
         parser.error("--manual и --auto несовместимы")
     try:
-        cfg = load_config(args.config)
+        cfg = load_config(args.config, missing_ok=args.auto)
         resolve_config(cfg, args.config)
         if args.auto:
             cfg["confirm_apply"] = False
+            cfg["allow_missing_spec"] = True
+            if not Path(cfg["project_path"]).exists():
+                # В --auto текущая папка — явный целевой проект пользователя.
+                cfg["project_path"] = str(Path.cwd().resolve())
+                print(f"Использую текущую папку: {cfg['project_path']}", flush=True)
         # Веб-провайдер проверяет зависимость до изменения проекта.
         provider = ClipboardRelay() if args.manual else WebProvider()
         if not first_setup(cfg["project_path"], auto=args.auto):
