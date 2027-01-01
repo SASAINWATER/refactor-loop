@@ -1,5 +1,6 @@
 """Общие фикстуры для тестов."""
 import sys
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -11,6 +12,10 @@ import git_ops
 import main
 import prompts
 import relay
+
+
+def python_command(code):
+    return subprocess.list2cmdline([sys.executable, "-c", code])
 
 
 class FakeProvider(relay.Provider):

@@ -104,7 +104,7 @@ class NoHangTest(unittest.TestCase):
             cfg.write_text(json.dumps({"project_path": str(proj), "test_command": ""}), encoding="utf-8")
             p = subprocess.run(
                 [sys.executable, str(ROOT / "main.py"), "--config", str(cfg), "--manual"],
-                input="n\n", capture_output=True, text=True, timeout=20,
+                input="n\n", capture_output=True, text=True, encoding="utf-8", timeout=20,
                 cwd=ROOT,
             )
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -123,7 +123,7 @@ class NoHangTest(unittest.TestCase):
             cfg.write_text(json.dumps({"project_path": str(proj), "test_command": ""}), encoding="utf-8")
             p = subprocess.run(
                 [sys.executable, str(ROOT / "main.py"), "--config", str(cfg), "--manual"],
-                input="y\nq\n", capture_output=True, text=True, timeout=30,
+                input="y\nq\n", capture_output=True, text=True, encoding="utf-8", timeout=30,
                 cwd=ROOT,
             )
             self.assertEqual(p.returncode, 0, p.stderr)

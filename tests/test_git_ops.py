@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 import git_ops
-from tests.helpers import make_project
+from tests.helpers import make_project, python_command
 
 
 def change(files=None, diff="", delete=None, need=None):
@@ -84,7 +84,11 @@ class ValidateTest(unittest.TestCase):
 
 class ApplyTest(unittest.TestCase):
     def test_write_changes_preserves_bom_and_crlf(self):
-        root = make_project({"crlf.py": "x = 1\r\n", "bom.py": "\ufeffy = 1\n"})
+        root = make_project()
+        (root / "crlf.py").write_bytes(b"x = 1\r\n")
+        (root / "bom.py").write_bytes(b"\xef\xbb\xbfy = 1\n")
+        git_ops.git(root, "add", "crlf.py", "bom.py")
+        git_ops.git(root, "commit", "-q", "-m", "newline fixtures")
         c = change(files={"crlf.py": "x = 2\n", "bom.py": "y = 2\n"})
         targets, opts = git_ops.validate(root, c, {"crlf.py", "bom.py"}, ["SPEC.md"],
                                          root / ".refactor_loop" / "t.patch")
@@ -122,10 +126,10 @@ class RunTestsTest(unittest.TestCase):
     def test_ok_and_fail(self):
         root = make_project()
         log = root / ".refactor_loop" / "t.log"
-        ok, out = git_ops.run_tests(root, f"{sys.executable} -c 'print(123)'", 10, log)
+        ok, out = git_ops.run_tests(root, python_command("print(123)"), 10, log)
         self.assertTrue(ok, out)
         self.assertIn("123", out)
-        ok, out = git_ops.run_tests(root, f"{sys.executable} -c 'import sys; sys.exit(2)'", 10, log)
+        ok, out = git_ops.run_tests(root, python_command("import sys; sys.exit(2)"), 10, log)
         self.assertFalse(ok)
         self.assertIn("exit=2", out)
 

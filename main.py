@@ -74,7 +74,8 @@ def validate_config(cfg):
     if "\0" in spec:
         raise SystemExit("spec_file не может содержать NUL.")
     spec_path = Path(spec)
-    if (spec_path.is_absolute() or ".." in spec_path.parts or ":" in spec
+    if (spec_path.is_absolute() or spec.startswith(("/", "\\"))
+            or ".." in spec_path.parts or ":" in spec
             or any(part.lower() in (".git", ".refactor_loop") for part in spec_path.parts)):
         raise SystemExit("spec_file должен быть относительным путём внутри проекта.")
     if spec_path == Path("."):
@@ -516,7 +517,7 @@ class Loop:
 def main():
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(line_buffering=True)
+            stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
         except (AttributeError, ValueError):
             pass
     parser = argparse.ArgumentParser(description=__doc__)

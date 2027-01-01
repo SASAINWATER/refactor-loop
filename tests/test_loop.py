@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import git_ops
 import main
-from tests.helpers import FakeProvider, cfg_for, file_block, make_project
+from tests.helpers import FakeProvider, cfg_for, file_block, make_project, python_command
 
 
 AUDIT = "```\nP1 | app.py | починить x -> x = 2\n```"
@@ -45,8 +45,7 @@ class LoopTest(unittest.TestCase):
 
     def test_failing_tests_then_recovery(self):
         root = make_project({"app.py": "x = 1\n"})
-        cmd = (f'{__import__("sys").executable} -c '
-               '"import pathlib, sys; sys.exit(1 if \'x = 3\' in pathlib.Path(\'app.py\').read_text() else 0)"')
+        cmd = python_command("import pathlib, sys; sys.exit(1 if 'x = 3' in pathlib.Path('app.py').read_text() else 0)")
         provider = FakeProvider(
             AUDIT,
             file_block("app.py", "x = 3\n"),   # тесты красные
@@ -63,8 +62,7 @@ class LoopTest(unittest.TestCase):
 
     def test_noop_retry_after_failed_attempt_preserves_working_state(self):
         root = make_project({"app.py": "x = 1\n"})
-        cmd = (f'{__import__("sys").executable} -c '
-               '"import pathlib, sys; sys.exit(1 if \'x = 3\' in pathlib.Path(\'app.py\').read_text() else 0)"')
+        cmd = python_command("import pathlib, sys; sys.exit(1 if 'x = 3' in pathlib.Path('app.py').read_text() else 0)")
         provider = FakeProvider(
             AUDIT,
             file_block("app.py", "x = 3\n"),  # красные тесты, изменений пока не откатываем
@@ -100,8 +98,7 @@ class LoopTest(unittest.TestCase):
 
     def test_invalid_retry_keeps_previous_attempt_consistent(self):
         root = make_project({"app.py": "x = 1\n"})
-        cmd = (f'{__import__("sys").executable} -c '
-               '"import pathlib, sys; sys.exit(1 if \'x = 3\' in pathlib.Path(\'app.py\').read_text() else 0)"')
+        cmd = python_command("import pathlib, sys; sys.exit(1 if 'x = 3' in pathlib.Path('app.py').read_text() else 0)")
         bad_diff = ("=== DIFF ===\n--- a/app.py\n+++ b/app.py\n"
                     "@@ -1 +1 @@\n-not present\n+x = 4\n=== END DIFF ===")
         provider = FakeProvider(
@@ -120,7 +117,7 @@ class LoopTest(unittest.TestCase):
 
     def test_red_baseline_is_not_a_license_to_ignore_red_tests(self):
         root = make_project({"app.py": "x = 1\n"})
-        cmd = f'{__import__("sys").executable} -c "import sys; sys.exit(1)"'
+        cmd = python_command("import sys; sys.exit(1)")
         provider = FakeProvider(AUDIT, file_block("app.py", "x = 2\n"))
         loop = main.Loop(cfg_for(root, test_command=cmd, allow_red_baseline=True,
                                  max_fails_per_task=1), provider)
