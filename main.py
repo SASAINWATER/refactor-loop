@@ -11,7 +11,8 @@ from pathlib import Path
 
 import git_ops
 import prompts
-from relay import ApiProvider, ClipboardRelay, Provider, ProviderError, Quit, prompt_input
+from relay import ClipboardRelay, Provider, ProviderError, Quit, prompt_input
+from web_relay import WebProvider
 
 DEFAULTS = {
     "spec_file": "SPEC.md",
@@ -517,7 +518,7 @@ def main():
     )
     parser.add_argument(
         "--auto", action="store_true",
-        help="полностью автоматический режим: API ИИ и применение правок без подтверждений",
+        help="автоматический цикл: создание Git-снимка и применение правок без подтверждений",
     )
     args = parser.parse_args()
     if args.manual and args.auto:
@@ -527,9 +528,8 @@ def main():
         resolve_config(cfg, args.config)
         if args.auto:
             cfg["confirm_apply"] = False
-        # API настраивается до любого изменения проекта, чтобы не создавать Git
-        # а затем падать из-за отсутствующих учётных данных.
-        provider = ClipboardRelay() if args.manual else ApiProvider.from_env()
+        # Веб-провайдер проверяет зависимость до изменения проекта.
+        provider = ClipboardRelay() if args.manual else WebProvider()
         if not first_setup(cfg["project_path"], auto=args.auto):
             return
         Loop(cfg, provider, args.reset).run()

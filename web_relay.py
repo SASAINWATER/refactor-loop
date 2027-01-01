@@ -1,0 +1,172 @@
+"""Автоматизация официальных веб-страниц через Playwright и Firefox."""
+import os
+import time
+from pathlib import Path
+
+from relay import Provider, ProviderError
+
+WEB_URLS = {
+    "coder": "https://arena.ai",
+    "critic": "https://gemini.google.com",
+}
+DEFAULT_PROMPT_SELECTOR = "textarea, [contenteditable='true']"
+DEFAULT_SEND_SELECTOR = (
+    "button[type='submit'], button[aria-label*='Send' i], "
+    "button[aria-label*='Отправить' i]"
+)
+DEFAULT_RESPONSE_SELECTOR = (
+    ".markdown, .prose, article, [data-testid*='message'], [data-testid*='response']"
+)
+
+
+class WebProvider(Provider):
+    """Открывает официальную страницу, отправляет промпт и читает ответ из DOM."""
+
+    def __init__(
+        self,
+        profile_dir=None,
+        firefox_executable=None,
+        playwright_factory=None,
+        prompt_selector=DEFAULT_PROMPT_SELECTOR,
+        send_selector=DEFAULT_SEND_SELECTOR,
+        response_selector=DEFAULT_RESPONSE_SELECTOR,
+        request_timeout_ms=30000,
+        login_timeout_ms=300000,
+        response_timeout_ms=120000,
+        headless=False,
+        timeout_error=None,
+    ):
+        self.profile_dir = Path(profile_dir) if profile_dir else (
+            Path.home() / ".refactor_loop" / "firefox-profile"
+        )
+        # По умолчанию Playwright использует свою совместимую сборку Firefox.
+        self.firefox_executable = (
+            firefox_executable or os.environ.get("REFACTOR_LOOP_FIREFOX_EXECUTABLE")
+        )
+        self.prompt_selector = prompt_selector
+        self.send_selector = send_selector
+        self.response_selector = response_selector
+        self.request_timeout_ms = request_timeout_ms
+        self.login_timeout_ms = login_timeout_ms
+        self.response_timeout_ms = response_timeout_ms
+        self.headless = headless
+        self._timeout_error = timeout_error or TimeoutError
+        self._playwright_factory = playwright_factory or self._load_playwright()
+
+    def _load_playwright(self):
+        try:
+            from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+            from playwright.sync_api import sync_playwright
+        except ImportError as e:
+            raise ProviderError(
+                "Для веб-режима установите Playwright: python -m pip install playwright"
+            ) from e
+        self._timeout_error = PlaywrightTimeoutError
+        return sync_playwright
+
+    def _wait_for_prompt(self, page):
+        """Ждём форму, не блокируя возможность ручного входа в браузере."""
+        deadline = time.monotonic() + self.login_timeout_ms / 1000
+        announced = False
+        while True:
+            try:
+                locator = page.locator(self.prompt_selector).first
+                if locator.count() and locator.is_visible():
+                    return locator
+            except Exception:
+                # Навигация после входа может временно сделать DOM недоступным.
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderError(
+                    "Не удалось найти форму промпта. Войдите в аккаунт в открытом Firefox, "
+                    "откройте чат и запустите программу снова."
+                )
+            if not announced:
+                print(
+                    "Если открылась страница входа, войдите в аккаунт в Firefox. "
+                    "После входа и открытия чата программа продолжит автоматически.",
+                    flush=True,
+                )
+                announced = True
+            page.wait_for_timeout(max(1, min(1000, int(remaining * 1000))))
+
+    def _find_visible(self, page, selector, timeout_ms):
+        locator = page.locator(selector).first
+        try:
+            locator.wait_for(state="visible", timeout=timeout_ms)
+            return locator
+        except self._timeout_error:
+            return None
+
+    def _response_text(self, page):
+        texts = page.locator(self.response_selector).all_inner_texts()
+        for text in reversed(texts):
+            if text and text.strip():
+                return text.strip()
+        return ""
+
+    def _wait_for_response(self, page, previous, prompt):
+        """Ждём новый ответ и краткой стабилизации потоковой выдачи."""
+        deadline = time.monotonic() + self.response_timeout_ms / 1000
+        last = ""
+        stable = 0
+        while time.monotonic() < deadline:
+            current = self._response_text(page)
+            if current and current != prompt.strip() and current != previous:
+                if current == last:
+                    stable += 1
+                else:
+                    last = current
+                    stable = 0
+                if stable >= 1:
+                    return current
+            page.wait_for_timeout(500)
+        raise ProviderError(
+            "Не удалось прочитать новый ответ на официальной странице. "
+            "Проверьте, что ответ появился в чате."
+        )
+
+    def _ask_on_page(self, page, url, prompt):
+        page.goto(url, wait_until="domcontentloaded", timeout=self.request_timeout_ms)
+        field = self._wait_for_prompt(page)
+        previous = self._response_text(page)
+        field.fill(prompt)
+        send = self._find_visible(page, self.send_selector, timeout_ms=3000)
+        if send is not None:
+            send.click()
+        else:
+            # Некоторые чаты отправляют сообщение по Enter.
+            field.press("Enter")
+        return self._wait_for_response(page, previous, prompt)
+
+    def ask(self, role, prompt):
+        if role not in WEB_URLS:
+            raise ProviderError(f"Неизвестная роль для веб-режима: {role}")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ProviderError("Промпт для веб-режима пуст")
+        print(f">>> Запрос через официальную страницу ({role})", flush=True)
+        try:
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            with self._playwright_factory() as playwright:
+                options = {
+                    "headless": self.headless,
+                    "viewport": {"width": 1280, "height": 900},
+                }
+                if self.firefox_executable:
+                    options["executable_path"] = self.firefox_executable
+                context = playwright.firefox.launch_persistent_context(
+                    user_data_dir=str(self.profile_dir), **options
+                )
+                try:
+                    page = context.pages[0] if context.pages else context.new_page()
+                    return self._ask_on_page(page, WEB_URLS[role], prompt)
+                finally:
+                    context.close()
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(
+                f"Ошибка Firefox: {e}. Если браузер не найден, выполните "
+                "python -m playwright install firefox."
+            ) from e
