@@ -103,7 +103,7 @@ class NoHangTest(unittest.TestCase):
             cfg = tmp / "config.json"
             cfg.write_text(json.dumps({"project_path": str(proj), "test_command": ""}), encoding="utf-8")
             p = subprocess.run(
-                [sys.executable, str(ROOT / "main.py"), "--config", str(cfg)],
+                [sys.executable, str(ROOT / "main.py"), "--config", str(cfg), "--manual"],
                 input="n\n", capture_output=True, text=True, timeout=20,
                 cwd=ROOT,
             )
@@ -122,7 +122,7 @@ class NoHangTest(unittest.TestCase):
             cfg = tmp / "config.json"
             cfg.write_text(json.dumps({"project_path": str(proj), "test_command": ""}), encoding="utf-8")
             p = subprocess.run(
-                [sys.executable, str(ROOT / "main.py"), "--config", str(cfg)],
+                [sys.executable, str(ROOT / "main.py"), "--config", str(cfg), "--manual"],
                 input="y\nq\n", capture_output=True, text=True, timeout=30,
                 cwd=ROOT,
             )
