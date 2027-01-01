@@ -53,13 +53,16 @@ def review_prompt(spec, task, diff, log):
 
 
 LINE = re.compile(r"^[\s\-*>|`|\d.)]*(P[0-2])\**\s*\|([^|\n]*)\|[ \t]*([^\n]+?)[ \t|`]*$", re.M)
-FILE = re.compile(r"^=== FILE: (.+?) ===[ \t]*\n(.*?)^=== END FILE ===", re.M | re.S)
-DIFF = re.compile(r"^=== DIFF ===[ \t]*\n(.*?)^=== END DIFF ===", re.M | re.S)
-DELETE = re.compile(r"^=== DELETE: (.+?) ===", re.M)
+FILE = re.compile(r"^[ \t]*=== FILE: (.+?) ===[ \t]*\n(.*?)^[ \t]*=== END FILE ===[ \t]*$", re.M | re.S)
+DIFF = re.compile(r"^[ \t]*=== DIFF ===[ \t]*\n(.*?)^[ \t]*=== END DIFF ===[ \t]*$", re.M | re.S)
+DELETE = re.compile(r"^[ \t]*=== DELETE: (.+?) ===[ \t]*$", re.M)
 
 
 def _path(p):
-    return p.strip(" `*").replace("\\", "/").removeprefix("./")
+    p = p.strip(" `*\"'").replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
 
 
 def _approved(answer):
@@ -71,8 +74,12 @@ def parse_tasks(answer):
     """[] — дефектов нет, None — формат не распознан."""
     if _approved(answer):
         return []
-    tasks = [{"prio": p, "files": [_path(f) for f in files.split(",") if _path(f)], "text": text}
-             for p, files, text in LINE.findall(answer)]
+    tasks = []
+    for p, files, text in LINE.findall(answer):
+        paths = [_path(f) for f in files.split(",") if _path(f)]
+        if not paths or not text.strip():
+            return None
+        tasks.append({"prio": p, "files": paths, "text": text.strip()})
     return tasks or None
 
 
@@ -84,23 +91,36 @@ def parse_verdict(answer):
 
 
 def _unfence(body, is_markdown=False):
+    if body == "":
+        return ""
     lines = body.rstrip("\n").split("\n")
-    if (not is_markdown and len(lines) > 1 and lines[0].startswith(("```", "~~~"))
-            and lines[-1].startswith(("```", "~~~"))):
-        lines = lines[1:-1]
+    if len(lines) > 1:
+        first, last = lines[0].strip(), lines[-1].strip()
+        fence = first[:3] if first.startswith(("```", "~~~")) else None
+        if fence and last.startswith(fence) and (not is_markdown or fence == "~~~"):
+            lines = lines[1:-1]
     return "\n".join(lines) + "\n"
 
 
 def parse_coder(answer):
-    """None — ответ обрезан или не по формату."""
+    """None — ответ обрезан, неоднозначен или не по формату."""
     files, diffs = FILE.findall(answer), DIFF.findall(answer)
-    opened = len(re.findall(r"^=== FILE: ", answer, re.M)), len(re.findall(r"^=== DIFF ===", answer, re.M))
-    if opened != (len(files), len(diffs)):
+    opened = (len(re.findall(r"^[ \t]*=== FILE: ", answer, re.M)),
+              len(re.findall(r"^[ \t]*=== DIFF ===", answer, re.M)))
+    closed = (len(re.findall(r"^[ \t]*=== END FILE ===[ \t]*$", answer, re.M)),
+              len(re.findall(r"^[ \t]*=== END DIFF ===[ \t]*$", answer, re.M)))
+    if opened != (len(files), len(diffs)) or closed != opened:
+        return None
+    file_items = [(_path(p), _unfence(b, _path(p).endswith(".md"))) for p, b in files]
+    if len({p for p, _ in file_items}) != len(file_items):
+        return None  # два блока для одного файла — неоднозначная правка
+    deletes = [_path(p) for p in DELETE.findall(DIFF.sub("", FILE.sub("", answer)))]
+    if len(set(deletes)) != len(deletes):
         return None
     result = {
-        "files": {_path(p): _unfence(b, _path(p).endswith(".md")) for p, b in files},
+        "files": dict(file_items),
         "diff": "".join(_unfence(d) for d in diffs),
-        "delete": [_path(p) for p in DELETE.findall(DIFF.sub("", FILE.sub("", answer)))],
+        "delete": deletes,
         "need": [],
     }
     if result["files"] or diffs or result["delete"]:
@@ -108,5 +128,8 @@ def parse_coder(answer):
     need = re.search(r"^[\s`*]*NEED:\s*(.+)$", answer, re.M)
     if not need:
         return None
-    result["need"] = [_path(p) for p in need[1].split(",")]
+    paths = [_path(p) for p in need[1].split(",") if _path(p)]
+    if not paths:
+        return None
+    result["need"] = paths
     return result
