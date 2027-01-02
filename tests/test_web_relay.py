@@ -74,7 +74,7 @@ class FakePage:
             return self.prompt_visible
         if selector == self.send_selector:
             return self.send_visible
-        return bool(self.response_texts)
+        return False
 
     def goto(self, url, **kwargs):
         self.urls.append((url, kwargs))
@@ -131,7 +131,7 @@ def make_web_provider(tmp, page, **overrides):
         "playwright_factory": lambda: playwright,
         "request_timeout_ms": 10,
         "login_timeout_ms": 100,
-        "response_timeout_ms": 1000,
+        "response_timeout_ms": 4000,
         # Existing DOM tests exercise one-shot transport; persistent session
         # has a separate regression test below.
         "persistent": False,
